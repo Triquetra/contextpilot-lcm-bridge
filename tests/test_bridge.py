@@ -217,7 +217,7 @@ def main() -> int:
           "3. inherits real ContextPilotEngine", BridgeClass.__bases__[0].__name__)
 
     engine = BridgeClass()
-    check(engine.name == "contextpilot-lcm-bridge", "4. engine name", engine.name)
+    check(engine.name == "lcm-contextpilot-bridge", "4. engine name", engine.name)
     check(engine._lcm_active is False, "5. _lcm_active False before compressor init")
 
     engine._ensure_compressor()
@@ -285,7 +285,7 @@ def main() -> int:
 
     # ── Status merge ──
     status = engine.get_status()
-    check(status.get("engine") == "contextpilot-lcm-bridge", "22. status engine name",
+    check(status.get("engine") == "lcm-contextpilot-bridge", "22. status engine name",
           str(status.get("engine")))
     check(status.get("lcm_active") is True, "23. status lcm_active")
     check(status.get("compression_count") == 1, "24. status compression_count",
@@ -309,14 +309,21 @@ def main() -> int:
     class MockCtx:
         def __init__(self):
             self.engine = None
+            self.middleware = {}
 
         def register_context_engine(self, e):
             self.engine = e
 
+        def register_middleware(self, kind, callback):
+            self.middleware.setdefault(kind, []).append(callback)
+
     ctx = MockCtx()
     bridge.register(ctx)
-    check(ctx.engine is not None and ctx.engine.name == "contextpilot-lcm-bridge",
+    check(ctx.engine is not None and ctx.engine.name == "lcm-contextpilot-bridge",
           "30. register() registers the bridge engine")
+    check(len(ctx.middleware.get("llm_request", [])) == 1,
+          "30b. register() registers exactly one llm_request middleware",
+          repr(ctx.middleware))
 
     # ── Init-order regression: tools must exist BEFORE on_session_start ──
     # Hermes injects engine tools from get_tool_schemas() (agent_init.py:2909)

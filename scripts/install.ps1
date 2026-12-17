@@ -1,5 +1,5 @@
 <#
-install.ps1 — symlink this repo into $HERMES_HOME/plugins/contextpilot-lcm-bridge
+install.ps1 — symlink this repo into $HERMES_HOME/plugins/lcm-contextpilot-bridge
 
 Usage:
   powershell -ExecutionPolicy Bypass -File scripts/install.ps1
@@ -11,7 +11,7 @@ HERMES_HOME resolution order:
 
 Manual copy fallback (no symlink privileges — e.g. missing admin rights or
 Windows Developer Mode):
-  Copy-Item -Recurse -Force . "$env:HERMES_HOME\plugins\contextpilot-lcm-bridge"
+  Copy-Item -Recurse -Force . "$env:HERMES_HOME\plugins\lcm-contextpilot-bridge"
 This script also falls back to a copy automatically if the symlink cannot be
 created.
 
@@ -20,7 +20,7 @@ No hardcoded user or machine paths in this script.
 
 $ErrorActionPreference = "Stop"
 
-$PluginName = "contextpilot-lcm-bridge"
+$PluginName = "lcm-contextpilot-bridge"
 $RepoRoot   = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 # --- Resolve HERMES_HOME ---

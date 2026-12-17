@@ -52,3 +52,6 @@ jobs:
 
       - name: Run bridge self-test against pinned upstreams
         run: python tests/test_bridge.py --upstream-dir upstream --verify-pins
+
+      - name: Run middleware tests against pinned upstreams
+        run: python tests/test_middleware.py --upstream-dir upstream

@@ -4,12 +4,34 @@ A thin integration bridge that combines the optimization pipeline of **ContextPi
 
 ## Overview
 
-The `contextpilot-lcm-bridge` is not a standalone engine, but a subclass that wires together two existing Hermes plugins. It inherits the full telemetry, deduplication, and reordering pipeline from `ContextPilotEngine` but overrides the compaction delegation to use `LCMEngine` from `hermes-lcm` instead of the default `ContextCompressor`.
+The `lcm-contextpilot-bridge` is not a standalone engine, but a subclass that wires together two existing Hermes plugins. It inherits the full telemetry, deduplication, and reordering pipeline from `ContextPilotEngine` but overrides the compaction delegation to use `LCMEngine` from `hermes-lcm` instead of the default `ContextCompressor`.
 
 **Key characteristics:**
 - **Zero Upstream Copying:** No code from the upstream plugins is duplicated.
-- **Inherited Pipeline:** Maintains all of ContextPilot's per-turn dedup and SDK patching.
+- **Inherited Pipeline:** Maintains all of ContextPilot's per-turn dedup and prefix replay.
 - **Advanced Compaction:** Leverages hermes-lcm's retrieval tools for actual context reduction.
+- **One Optimization Pass per Request:** Per-turn optimization runs as an `llm_request` middleware, never through monkeypatches.
+
+## Per-turn optimization middleware
+
+The bridge registers a single `llm_request` middleware and does **not** install
+ContextPilot's two upstream patching entry points (`AIAgent._sanitize_api_messages`
+and the OpenAI SDK `Completions`/`Responses` client hooks). Its
+`on_session_start` override keeps ContextPilot's state setup but skips both
+patches.
+
+Middleware callbacks run in plugin load order, and plugin directories load
+sorted by key. The plugin is named `lcm-contextpilot-bridge` so it sorts after
+`hermes-skill-router` (`h` < `l`); the middleware therefore sees the final
+payload — with the skill catalog already stripped and the router's shortlist
+appended. That gives one `optimize_api_messages` pass per request, a stable
+prefix-replay cache, and dedup markers that can only reference content still
+present in the sent payload.
+
+**Accepted trade-off:** payloads without a chat-completions `messages` list
+(Codex Responses and Anthropic Messages shapes) and direct-SDK auxiliary
+callers no longer get ContextPilot dedup. The default profile uses
+`chat_completions` (ollama-cloud).
 
 ## Requirements
 
@@ -26,8 +48,15 @@ updates are a `git reset --hard <tag>` with no copy step and no drift:
 
 ```bash
 git clone https://github.com/Triquetra/contextpilot-lcm-bridge.git ~/projects/contextpilot-lcm-bridge
-ln -s ~/projects/contextpilot-lcm-bridge "$HERMES_HOME/plugins/contextpilot-lcm-bridge"
+ln -s ~/projects/contextpilot-lcm-bridge "$HERMES_HOME/plugins/lcm-contextpilot-bridge"
 ```
+
+> Upgrading from the old name: remove the old
+> `$HERMES_HOME/plugins/contextpilot-lcm-bridge` symlink and replace
+> `contextpilot-lcm-bridge` with `lcm-contextpilot-bridge` in
+> `plugins.enabled` and `context.engine` in your Hermes config. Both entries
+> must use the new name, and only one of the two plugin directories may exist
+> (two enabled copies would load two context engines).
 
 Or run `scripts/install.sh`, which resolves `$HERMES_HOME` and does the same
 (backing up an existing directory first).
@@ -35,8 +64,8 @@ Or run `scripts/install.sh`, which resolves `$HERMES_HOME` and does the same
 ### Option 2: Manual fallback
 
 Copy the contents of this repository directly into a new folder named
-`contextpilot-lcm-bridge` within your Hermes plugins directory:
-`$HERMES_HOME/plugins/contextpilot-lcm-bridge/`
+`lcm-contextpilot-bridge` within your Hermes plugins directory:
+`$HERMES_HOME/plugins/lcm-contextpilot-bridge/`
 
 > An installed copy does **not** update itself. Note that a manual copy carries
 > no `.git`, so `scripts/check_and_update.py` (below) cannot run against it.
@@ -55,6 +84,17 @@ interpreter, breaking unrelated plugins and session finalization.
 So: keep the plugin root import-clean. Only `__init__.py` may live there — test
 and tooling code goes in `tests/` and `scripts/`, which the loader never globs.
 `tests/test_bridge.py` asserts this invariant so it cannot regress.
+
+## Verifying an install
+
+- `tests/test_bridge.py` — the authoritative compatibility gate against the
+  upstream plugin checkouts (run with `--upstream-dir <dir>`).
+- `tests/test_middleware.py` — the `llm_request` middleware unit tests plus,
+  when the installed upstream plugins and Hermes are available, the real
+  plugin-discovery ordering check (router before bridge), the integration
+  payload check, and the prefix-replay cache check.
+- `scripts/verify-bridge.py` — standalone install check outside Hermes (stubs
+  the host runtime): exit 0 = bridge composes against the installed siblings.
 
 ## Updating an installed copy
 

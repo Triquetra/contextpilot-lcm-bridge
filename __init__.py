@@ -1,10 +1,24 @@
 """ContextPilot-LCM Bridge — a thin subclass that combines both plugins.
 
-Inherits ContextPilotEngine (per-turn dedup/reorder/telemetry/SDK patching)
-and overrides only the compaction delegation to use LCMEngine instead of the
-built-in ContextCompressor. All of ContextPilot's optimization pipeline is
-inherited untouched. All of hermes-lcm's DAG compaction and retrieval tools
-are delegated to directly.
+Inherits ContextPilotEngine (per-turn dedup/reorder/telemetry) and overrides
+the compaction delegation to use LCMEngine instead of the built-in
+ContextCompressor, plus the session-start hook and per-request optimization
+entry point. All of hermes-lcm's DAG compaction and retrieval tools are
+delegated to directly.
+
+Per-request optimization runs as ONE ``llm_request`` middleware registered by
+``register()`` (the upstream monkeypatches — the ``AIAgent._sanitize_api_messages``
+wrapper and the OpenAI SDK ``Completions``/``Responses`` client patching — are
+deliberately NOT installed). Plugin middleware runs in plugin load order, and
+plugin directories load sorted by key; the plugin is named
+``lcm-contextpilot-bridge`` so it sorts after ``hermes-skill-router``. The
+middleware therefore sees the final payload (skill catalog already stripped and
+the shortlist appended), so optimization runs once per request and dedup state
+can only ever reference blocks present in the payload being sent.
+
+Accepted trade-off: payloads without a chat-completions ``messages`` list
+(Responses and Anthropic shapes) and direct-SDK auxiliary callers no longer get
+ContextPilot dedup. The default profile is chat_completions/ollama-cloud.
 
 Zero lines of upstream code copied. When either plugin updates, the
 improvements flow through automatically as long as the ContextEngine ABC
@@ -13,6 +27,7 @@ interface stays stable.
 Requires: contextpilot and hermes-lcm plugins already installed in Hermes.
 """
 
+import copy
 import inspect
 import json
 import logging
@@ -21,7 +36,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
-logger = logging.getLogger("contextpilot_lcm_bridge")
+logger = logging.getLogger("lcm_contextpilot_bridge")
 
 # ── Import ContextPilotEngine from the sibling contextpilot plugin ──────────
 # Hermes loads plugins under the hermes_plugins namespace. When this plugin's
@@ -79,7 +94,7 @@ def _import_contextpilot_engine():
     cp_dir = Path(hermes_home) / "plugins" / "contextpilot"
     if not cp_dir.exists():
         logger.error(
-            "[contextpilot-lcm] contextpilot plugin not found at %s", cp_dir
+            "[lcm-contextpilot] contextpilot plugin not found at %s", cp_dir
         )
         return None
     import importlib.util
@@ -109,7 +124,7 @@ def _import_lcm_engine():
     lcm_dir = Path(hermes_home) / "plugins" / "hermes-lcm"
     if not lcm_dir.exists():
         logger.error(
-            "[contextpilot-lcm] hermes-lcm plugin not found at %s", lcm_dir
+            "[lcm-contextpilot] hermes-lcm plugin not found at %s", lcm_dir
         )
         return None
     import importlib.util
@@ -137,7 +152,7 @@ def _import_lcm_engine():
         engine_spec.loader.exec_module(engine_mod)
         return getattr(engine_mod, "LCMEngine", None)
     except Exception as e:
-        logger.error("[contextpilot-lcm] Failed to import LCMEngine: %s", e)
+        logger.error("[lcm-contextpilot] Failed to import LCMEngine: %s", e)
         return None
 
 
@@ -155,7 +170,7 @@ def _build_bridge_class():
     CPE = _import_contextpilot_engine()
     if CPE is None:
         logger.error(
-            "[contextpilot-lcm] ContextPilot plugin not found — "
+            "[lcm-contextpilot] ContextPilot plugin not found — "
             "install it first: hermes plugins install EfficientContext/ContextPilot"
         )
         return None
@@ -163,7 +178,7 @@ def _build_bridge_class():
     LCMEngine = _import_lcm_engine()
     if LCMEngine is None:
         logger.error(
-            "[contextpilot-lcm] hermes-lcm plugin not found — "
+            "[lcm-contextpilot] hermes-lcm plugin not found — "
             "install it first: hermes plugins install stephenschoettler/hermes-lcm"
         )
         return None
@@ -171,14 +186,16 @@ def _build_bridge_class():
     class ContextPilotLCMBridge(CPE):
         """ContextPilot + hermes-lcm bridge.
 
-        Inherits all of ContextPilotEngine (optimize_api_messages, sanitizer
-        hook, OpenAI SDK patching, telemetry, prefix replay, dedup, reorder)
-        and overrides only the compaction delegation to use LCMEngine.
+        Inherits ContextPilotEngine (optimize_api_messages, telemetry, prefix
+        replay, dedup, reorder) and overrides the compaction delegation to use
+        LCMEngine. The upstream monkeypatch entry points are never installed:
+        per-request optimization runs through the llm_request middleware that
+        ``register()`` adds instead.
         """
 
         @property
         def name(self):
-            return "contextpilot-lcm-bridge"
+            return "lcm-contextpilot-bridge"
 
         def __init__(self):
             # Don't call super().__init__() — it sets _compressor = None and
@@ -191,6 +208,28 @@ def _build_bridge_class():
             # (compression.threshold), and it has to be pushed back down.
             self._lcm_threshold_seen = None
 
+        def on_session_start(self, session_id, **kwargs):
+            """Replicate ContextPilotEngine.on_session_start WITHOUT the patches.
+
+            The inherited implementation installs two monkeypatches: the
+            ``AIAgent._sanitize_api_messages`` wrapper (runs before llm_request
+            middleware) and the OpenAI SDK ``Completions``/``Responses`` hooks
+            (run after it). With hermes-skill-router stripping the skill
+            catalog in middleware, those two passes would see different
+            payloads, optimizing the request twice and alternating the
+            prefix-replay cache. The bridge therefore only does the state
+            setup and leaves optimization to its llm_request middleware.
+            """
+            self._session_id = session_id
+            self._model = kwargs.get("model", "")
+            self._base_url = ""
+            self._api_key = ""
+            self._provider = ""
+            self._config_context_length = kwargs.get("context_length", None)
+            self._ensure_compressor()
+            if self._compressor and hasattr(self._compressor, "on_session_start"):
+                self._compressor.on_session_start(session_id, **kwargs)
+
         def _ensure_compressor(self):
             """Override: create LCMEngine instead of ContextCompressor."""
             if self._compressor is not None:
@@ -200,10 +239,10 @@ def _build_bridge_class():
             try:
                 self._compressor = LCMEngine(config=None, hermes_home=hermes_home)
                 self._lcm_active = True
-                logger.info("[contextpilot-lcm] LCMEngine initialized for compaction")
+                logger.info("[lcm-contextpilot] LCMEngine initialized for compaction")
             except Exception as e:
                 logger.warning(
-                    "[contextpilot-lcm] LCMEngine init failed (%s), "
+                    "[lcm-contextpilot] LCMEngine init failed (%s), "
                     "falling back to built-in ContextCompressor", e,
                 )
                 # Fall back to parent's _ensure_compressor (creates ContextCompressor)
@@ -242,7 +281,7 @@ def _build_bridge_class():
                     )
                 except Exception as exc:
                     logger.warning(
-                        "[contextpilot-lcm] could not hand the %s-token window to LCM: %s",
+                        "[lcm-contextpilot] could not hand the %s-token window to LCM: %s",
                         host_window, exc,
                     )
             super()._sync_compressor_state()
@@ -283,13 +322,13 @@ def _build_bridge_class():
                 super()._sync_compressor_state()
                 self._lcm_threshold_seen = getattr(self, "threshold_percent", None)
                 logger.info(
-                    "[contextpilot-lcm] applied host compression threshold %.3f "
+                    "[lcm-contextpilot] applied host compression threshold %.3f "
                     "(LCM threshold_tokens=%s)",
                     float(current), getattr(inner, "threshold_tokens", 0),
                 )
             except Exception as exc:
                 logger.warning(
-                    "[contextpilot-lcm] could not apply host compression threshold %.3f: %s",
+                    "[lcm-contextpilot] could not apply host compression threshold %.3f: %s",
                     float(current), exc,
                 )
 
@@ -407,7 +446,7 @@ def _build_bridge_class():
                 status = self._compressor.get_status()
             else:
                 status = super().get_status()
-            status["engine"] = "contextpilot-lcm-bridge"
+            status["engine"] = "lcm-contextpilot-bridge"
             status["lcm_active"] = getattr(self, "_lcm_active", False)
             status["contextpilot_chars_saved"] = getattr(self, "_total_chars_saved", 0)
             status["contextpilot_docs_reordered"] = getattr(self, "_total_reordered", 0)
@@ -418,14 +457,84 @@ def _build_bridge_class():
     return ContextPilotLCMBridge
 
 
+def _first_system_content(messages):
+    """Return the text of the first system-role message ("" when none).
+
+    Mirrors the upstream optimize pass, which reads the first system message's
+    string content as its ``system_content``.
+    """
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+            return "\n".join(parts)
+        return ""
+    return ""
+
+
+def build_llm_request_middleware(engine):
+    """Build the ``llm_request`` callback that runs ContextPilot optimization.
+
+    Runs AFTER hermes-skill-router (the bridge plugin key sorts after
+    ``hermes-skill-router`` and middleware callbacks run in plugin load
+    order), so it optimizes the final payload. Fail-open on every error: a
+    middleware bug must never abort a model call. Payloads without a
+    chat-completions ``messages`` list (Responses/Anthropic shapes) are left
+    untouched.
+    """
+
+    def on_llm_request(request, **kwargs):
+        if engine is None:
+            return None
+        try:
+            if not isinstance(request, dict):
+                return None
+            messages = request.get("messages")
+            if not isinstance(messages, list):
+                return None
+            incoming = copy.deepcopy(messages)
+            system_content = _first_system_content(incoming)
+            result = engine.optimize_api_messages(
+                incoming, system_content=system_content,
+            )
+            optimized = result
+            if isinstance(result, tuple):
+                optimized = result[0] if result else None
+            if not isinstance(optimized, list) or optimized == incoming:
+                return None
+            return {"request": {**request, "messages": optimized}}
+        except Exception:
+            logger.debug(
+                "[lcm-contextpilot] llm_request middleware failed; "
+                "leaving the request untouched",
+                exc_info=True,
+            )
+            return None
+
+    return on_llm_request
+
+
 def register(ctx):
     """Hermes plugin entry point."""
     global _BridgeClass
     if _BridgeClass is None:
         _BridgeClass = _build_bridge_class()
-    if _BridgeClass is None:
-        logger.error("[contextpilot-lcm] Bridge not built — dependencies missing")
-        return
-    engine = _BridgeClass()
-    ctx.register_context_engine(engine)
-    logger.info("[contextpilot-lcm] Bridge registered as context engine")
+    engine = None
+    if _BridgeClass is not None:
+        engine = _BridgeClass()
+        ctx.register_context_engine(engine)
+        logger.info("[lcm-contextpilot] Bridge registered as context engine")
+    else:
+        logger.error("[lcm-contextpilot] Bridge not built — dependencies missing")
+    # Register the middleware even when the engine could not be built: it then
+    # answers None (fail-open) but the plugin's declared capability is truthful.
+    ctx.register_middleware("llm_request", build_llm_request_middleware(engine))

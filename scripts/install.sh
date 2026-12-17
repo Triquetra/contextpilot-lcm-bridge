@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# install.sh — symlink this repo into $HERMES_HOME/plugins/contextpilot-lcm-bridge
+# install.sh — symlink this repo into $HERMES_HOME/plugins/lcm-contextpilot-bridge
 #
 # Usage:
 #   ./scripts/install.sh
@@ -13,14 +13,14 @@
 # Manual copy fallback (no symlink privileges, or if this script's symlink
 # step fails):
 #   mkdir -p "$HERMES_HOME/plugins"
-#   cp -R . "$HERMES_HOME/plugins/contextpilot-lcm-bridge"
-# (PowerShell equivalent: Copy-Item -Recurse "$env:HERMES_HOME\plugins\contextpilot-lcm-bridge")
+#   cp -R . "$HERMES_HOME/plugins/lcm-contextpilot-bridge"
+# (PowerShell equivalent: Copy-Item -Recurse "$env:HERMES_HOME\plugins\lcm-contextpilot-bridge")
 #
 # No hardcoded user or machine paths in this script.
 
 set -euo pipefail
 
-PLUGIN_NAME="contextpilot-lcm-bridge"
+PLUGIN_NAME="lcm-contextpilot-bridge"
 
 # --- Resolve repo root (this script lives in <repo>/scripts/) ----------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

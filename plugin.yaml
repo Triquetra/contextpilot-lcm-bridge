@@ -1,4 +1,5 @@
-name: contextpilot-lcm-bridge
+name: lcm-contextpilot-bridge
 type: context_engine
-version: "0.1.8"
-description: "Bridge: ContextPilot per-turn dedup/reorder + hermes-lcm DAG-based lossless compaction. Inherits ContextPilotEngine, delegates compaction to LCMEngine. Requires both contextpilot and hermes-lcm plugins installed."
+version: "0.2.0"
+provides_middleware: ["llm_request"]
+description: "Bridge: ContextPilot per-turn dedup/reorder + hermes-lcm DAG-based lossless compaction. Inherits ContextPilotEngine, delegates compaction to LCMEngine, and registers a single llm_request middleware (no monkeypatches) that sorts after hermes-skill-router. Requires both contextpilot and hermes-lcm plugins installed."
