@@ -16,6 +16,13 @@ middleware therefore sees the final payload (skill catalog already stripped and
 the shortlist appended), so optimization runs once per request and dedup state
 can only ever reference blocks present in the payload being sent.
 
+Hermes clones the registered context engine per agent (``clone_for_agent``) and
+runs ``on_session_start``/``on_context_compressed`` on the clone. The middleware
+therefore resolves the engine by the request's ``session_id`` through the
+per-session registry populated by ``on_session_start``, falling back to the
+shared instance only when no clone is registered. Per-session ContextPilot
+counters and dedup caches reset at each session boundary and compaction.
+
 Accepted trade-off: payloads without a chat-completions ``messages`` list
 (Responses and Anthropic shapes) and direct-SDK auxiliary callers no longer get
 ContextPilot dedup. The default profile is chat_completions/ollama-cloud.
@@ -33,10 +40,58 @@ import json
 import logging
 import os
 import sys
+import threading
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List
 
 logger = logging.getLogger("lcm_contextpilot_bridge")
+
+
+# ── Per-session engine registry ──────────────────────────────────────────────
+# Hermes clones the registered context engine per agent (ContextEngine.
+# clone_for_agent), and the lifecycle hooks run on different objects: the host
+# calls on_session_start on the per-agent clone, while the llm_request
+# middleware is a process-wide callback built by register() around the ONE
+# shared instance. Optimizing the shared instance meant per-session state
+# (the session id feeding telemetry, the turn counter, the dedup caches) never
+# belonged to the live session. Clones announce themselves here from
+# on_session_start so the middleware can route each request to the engine
+# instance that belongs to its session. Weak references let a clone be
+# collected with its agent — no cleanup hook required.
+
+_SESSION_ENGINES: "weakref.WeakValueDictionary[str, Any]" = weakref.WeakValueDictionary()
+_SESSION_ENGINES_LOCK = threading.Lock()
+
+
+def _register_session_engine(session_id, engine):
+    """Map ``session_id`` to the engine clone serving that session."""
+    sid = str(session_id or "").strip()
+    if not sid or engine is None:
+        return
+    with _SESSION_ENGINES_LOCK:
+        _SESSION_ENGINES[sid] = engine
+
+
+def _unregister_session_engine(session_id, engine=None):
+    """Drop the mapping for ``session_id`` (only if it is still ``engine``)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _SESSION_ENGINES_LOCK:
+        if engine is None or _SESSION_ENGINES.get(sid) is engine:
+            _SESSION_ENGINES.pop(sid, None)
+
+
+def _resolve_session_engine(session_id, fallback=None):
+    """Return the engine clone registered for ``session_id``, else ``fallback``."""
+    sid = str(session_id or "").strip()
+    if sid:
+        with _SESSION_ENGINES_LOCK:
+            engine = _SESSION_ENGINES.get(sid)
+        if engine is not None:
+            return engine
+    return fallback
 
 # ── Import ContextPilotEngine from the sibling contextpilot plugin ──────────
 # Hermes loads plugins under the hermes_plugins namespace. When this plugin's
@@ -219,16 +274,48 @@ def _build_bridge_class():
             payloads, optimizing the request twice and alternating the
             prefix-replay cache. The bridge therefore only does the state
             setup and leaves optimization to its llm_request middleware.
+
+            The host calls this on the per-agent CLONE, not on the shared
+            engine the middleware was built with. So this hook also announces
+            the clone in the session registry (the middleware routes requests
+            by session_id to it) and resets the per-session ContextPilot
+            counters and dedup caches.
             """
+            previous_session_id = getattr(self, "_session_id", None)
+            if previous_session_id and previous_session_id != session_id:
+                _unregister_session_engine(previous_session_id, self)
             self._session_id = session_id
             self._model = kwargs.get("model", "")
             self._base_url = ""
             self._api_key = ""
             self._provider = ""
             self._config_context_length = kwargs.get("context_length", None)
+            # A session boundary starts fresh accounting and an empty
+            # prefix-replay/dedup cache, even when the same clone is reused
+            # (run_agent drives on_session_end -> on_session_reset ->
+            # on_session_start when a session is replaced).
+            self.on_context_compressed(0, 0)
+            _register_session_engine(session_id, self)
             self._ensure_compressor()
             if self._compressor and hasattr(self._compressor, "on_session_start"):
                 self._compressor.on_session_start(session_id, **kwargs)
+
+        def on_context_compressed(self, old_count, new_count):
+            """Clear dedup/prefix-replay caches AND per-session counters.
+
+            The inherited implementation only clears the caches, leaving
+            ``_optimize_count`` and the cumulative savings counters running
+            across compactions. Compaction rewrites the transcript, so the
+            cache and the per-session accounting restart from zero together
+            (``compress()`` calls this after every compaction attempt, and
+            ``on_session_start``/``on_session_reset`` call it at session
+            boundaries).
+            """
+            super().on_context_compressed(old_count, new_count)
+            self._total_chars_saved = 0
+            self._total_reordered = 0
+            self._total_docs_deduped = 0
+            self._optimize_count = 0
 
         def _ensure_compressor(self):
             """Override: create LCMEngine instead of ContextCompressor."""
@@ -486,14 +573,22 @@ def build_llm_request_middleware(engine):
 
     Runs AFTER hermes-skill-router (the bridge plugin key sorts after
     ``hermes-skill-router`` and middleware callbacks run in plugin load
-    order), so it optimizes the final payload. Fail-open on every error: a
-    middleware bug must never abort a model call. Payloads without a
-    chat-completions ``messages`` list (Responses/Anthropic shapes) are left
-    untouched.
+    order), so it optimizes the final payload. Each request is routed to the
+    engine CLONE whose ``on_session_start`` registered it for the request's
+    ``session_id`` kwarg (Hermes clones the context engine per agent), so
+    optimization uses the per-session instance that holds the session id, the
+    turn counter, and the dedup caches. Falls back to the shared ``engine``
+    when no clone is registered for the session (e.g. direct callers with no
+    session). Fail-open on every error: a middleware bug must never abort a
+    model call. Payloads without a chat-completions ``messages`` list
+    (Responses/Anthropic shapes) are left untouched.
     """
 
     def on_llm_request(request, **kwargs):
-        if engine is None:
+        target = _resolve_session_engine(kwargs.get("session_id"), fallback=None)
+        if target is None or not callable(getattr(target, "optimize_api_messages", None)):
+            target = engine
+        if target is None or not callable(getattr(target, "optimize_api_messages", None)):
             return None
         try:
             if not isinstance(request, dict):
@@ -503,13 +598,17 @@ def build_llm_request_middleware(engine):
                 return None
             incoming = copy.deepcopy(messages)
             system_content = _first_system_content(incoming)
-            result = engine.optimize_api_messages(
+            result = target.optimize_api_messages(
                 incoming, system_content=system_content,
             )
             optimized = result
             if isinstance(result, tuple):
                 optimized = result[0] if result else None
-            if not isinstance(optimized, list) or optimized == incoming:
+            if not isinstance(optimized, list) or optimized == messages:
+                # Compare against the pristine request list, not `incoming`:
+                # the upstream optimizer can mutate its input in place and
+                # return that same list, which would make the comparison
+                # always True and silently drop the rewrite.
                 return None
             return {"request": {**request, "messages": optimized}}
         except Exception:

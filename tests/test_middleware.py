@@ -142,6 +142,61 @@ def test_middleware_units(bridge) -> None:
     check(list_engine.calls[0]["system_content"] == "part one",
           "list-part system content flattened", repr(list_engine.calls[0]["system_content"]))
 
+    # In-place optimizer: upstream optimize_api_messages mutates the list it
+    # receives and can return that same list. The middleware must still see
+    # the rewrite (compare against the pristine request messages).
+    class InPlaceEngine(FakeEngine):
+        def optimize_api_messages(self, messages, *, system_content=""):
+            self.calls.append({"messages": copy.deepcopy(messages), "system_content": system_content})
+            messages[1]["content"] = "hello (rewritten)"
+            return messages, {"chars_saved": 9}
+
+    inplace = InPlaceEngine()
+    out = bridge.build_llm_request_middleware(inplace)(
+        {"messages": copy.deepcopy(original)})
+    check(isinstance(out, dict)
+          and out["request"]["messages"][1]["content"] == "hello (rewritten)",
+          "in-place optimization (engine mutates and returns its input) still rewrites",
+          repr(out)[:120])
+    check(len(inplace.calls) == 1, "in-place optimizer called once per request",
+          str(len(inplace.calls)))
+
+    # Per-session routing: the middleware optimizes the clone registered for
+    # the request's session_id, never the shared fallback engine.
+    shared = FakeEngine(result=(copy.deepcopy(changed), {"chars_saved": 9}))
+    clone = FakeEngine(result=(copy.deepcopy(changed), {"chars_saved": 11}))
+    bridge._register_session_engine("sess-clone", clone)
+    routed_cb = bridge.build_llm_request_middleware(shared)
+    out = routed_cb({"messages": copy.deepcopy(original)}, session_id="sess-clone")
+    check(isinstance(out, dict) and out["request"]["messages"] == changed,
+          "session-routed request rewritten by the registered clone", repr(out)[:120])
+    check(len(clone.calls) == 1 and len(shared.calls) == 0,
+          "clone optimized once; shared engine untouched",
+          f"clone={len(clone.calls)} shared={len(shared.calls)}")
+    out = routed_cb({"messages": copy.deepcopy(original)}, session_id="sess-unknown")
+    check(isinstance(out, dict) and len(shared.calls) == 1
+          and len(clone.calls) == 1,
+          "unknown session falls back to the shared engine once",
+          f"clone={len(clone.calls)} shared={len(shared.calls)}")
+    out = routed_cb({"messages": copy.deepcopy(original)})
+    check(isinstance(out, dict) and len(shared.calls) == 2,
+          "missing session_id falls back to the shared engine",
+          f"shared={len(shared.calls)}")
+    bridge._unregister_session_engine("sess-clone", clone)
+    check(bridge._resolve_session_engine("sess-clone", fallback=None) is None,
+          "unregistered session no longer resolves to the clone")
+    clone2 = FakeEngine(result=(changed, {}))
+    bridge._register_session_engine("sess-replace", clone)
+    bridge._register_session_engine("sess-replace", clone2)
+    check(bridge._resolve_session_engine("sess-replace") is clone2,
+          "re-registering a session id replaces the mapped clone")
+    bridge._unregister_session_engine("sess-replace", clone)
+    check(bridge._resolve_session_engine("sess-replace") is clone2,
+          "unregister with a non-owning engine keeps the current mapping")
+    bridge._unregister_session_engine("sess-replace", clone2)
+    check(bridge._resolve_session_engine("sess-replace") is None,
+          "unregister with the owning engine drops the mapping")
+
 
 # ── Tier 2: real upstream plugins ───────────────────────────────────────────
 
@@ -215,6 +270,9 @@ def test_register_and_no_patches(bridge, env_home: Path) -> None:
 
             def _sync_compressor_state(self):
                 pass
+
+            def clone_for_agent(self):
+                return copy.deepcopy(self)
 
         ctx_mod.ContextEngine = ContextEngine
         sys.modules["agent"] = agent_mod
@@ -344,6 +402,121 @@ def test_register_and_no_patches(bridge, env_home: Path) -> None:
             else:
                 sys.modules[name] = mod
         sys.modules.pop("run_agent", None)
+
+
+def test_clone_session_routing(bridge, env_home: Path) -> None:
+    """Middleware routes by session_id to the per-agent clone; telemetry and
+    per-session counters belong to that clone and reset on new session /
+    compaction."""
+    print("\n[2b] Per-agent clone routing: session_hash + per-session counters")
+    import hashlib
+    BridgeClass = bridge._build_bridge_class()
+    if BridgeClass is None:
+        check(False, "bridge class built for clone routing test")
+        return
+    telemetry_path = env_home / "contextpilot-telemetry.jsonl"
+    prev_telemetry = os.environ.get("CONTEXTPILOT_TELEMETRY_FILE")
+    os.environ["CONTEXTPILOT_TELEMETRY_FILE"] = str(telemetry_path)
+
+    def _turn_records():
+        if not telemetry_path.is_file():
+            return []
+        records = []
+        for line in telemetry_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if record.get("type") == "turn":
+                records.append(record)
+        return records
+
+    def _hash(session_id):
+        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+
+    shared = BridgeClass()
+    clone = shared.clone_for_agent()
+    check(clone is not shared and type(clone) is BridgeClass,
+          "clone_for_agent returns a per-agent copy of the bridge engine")
+    clone.on_session_start("sess-clone-a", model="gpt-4", context_length=200000)
+    check(bridge._resolve_session_engine("sess-clone-a") is clone,
+          "on_session_start registers the clone for its session id")
+    check(bridge._resolve_session_engine("sess-not-there") is None,
+          "unrelated session ids stay unresolved")
+    check(getattr(shared, "_session_id", None) is None,
+          "shared engine does not receive the clone's session id",
+          str(getattr(shared, "_session_id", None)))
+
+    block = "\n".join(
+        f"Repeated context line {i}: alpha beta gamma delta epsilon zeta eta theta"
+        for i in range(30)
+    )
+    msgs = [
+        {"role": "system", "content": block},
+        {"role": "user", "content": block},
+    ]
+    cb = bridge.build_llm_request_middleware(shared)
+    out = cb({"model": "m", "messages": copy.deepcopy(msgs)},
+             session_id="sess-clone-a")
+    check(isinstance(out, dict), "middleware rewrote the request through the clone",
+          repr(out)[:120])
+    check(clone._optimize_count == 1 and shared._optimize_count == 0,
+          "middleware optimized the clone, not the shared engine",
+          f"clone={clone._optimize_count} shared={shared._optimize_count}")
+    records = _turn_records()
+    check(len(records) == 1, "one turn telemetry record written", str(len(records)))
+    if records:
+        record = records[-1]
+        check(record.get("session_hash") == _hash("sess-clone-a"),
+              "telemetry turn record carries the clone's non-null session_hash",
+              f"session_hash={record.get('session_hash')!r}")
+        check(record.get("turn") == 1, "first turn of the session is 1",
+              str(record.get("turn")))
+
+    # Same clone, same session: turn counter advances per API call.
+    cb({"model": "m", "messages": copy.deepcopy(msgs)}, session_id="sess-clone-a")
+    check(clone._optimize_count == 2, "turn counter advances on the same session",
+          str(clone._optimize_count))
+
+    # New session on the same clone: counters reset, old id unmapped.
+    clone.on_session_start("sess-clone-b", model="gpt-4", context_length=200000)
+    check(clone._optimize_count == 0 and clone._total_chars_saved == 0,
+          "new session resets per-session counters",
+          f"count={clone._optimize_count} saved={clone._total_chars_saved}")
+    check(clone._session_id == "sess-clone-b",
+          "new session updates the clone's session id", str(clone._session_id))
+    check(bridge._resolve_session_engine("sess-clone-a") is None
+          and bridge._resolve_session_engine("sess-clone-b") is clone,
+          "session registry drops the old id and maps the new one")
+    out_b = cb({"model": "m", "messages": copy.deepcopy(msgs)},
+               session_id="sess-clone-b")
+    check(isinstance(out_b, dict) and clone._optimize_count == 1,
+          "new session starts its turn counter at 1",
+          f"count={clone._optimize_count}")
+    records = _turn_records()
+    check(len(records) == 2 and records[-1].get("session_hash") == _hash("sess-clone-b"),
+          "new session's telemetry record carries the new session_hash",
+          f"n={len(records)} last={records[-1] if records else None}")
+
+    # Compaction path (bridge.compress -> on_context_compressed) resets both
+    # caches and per-session counters.
+    small = [{"role": "user", "content": f"msg {i}"} for i in range(20)]
+    clone.compress(small, current_tokens=40000)
+    check(clone._optimize_count == 0 and clone._total_chars_saved == 0,
+          "compaction resets per-session counters",
+          f"count={clone._optimize_count} saved={clone._total_chars_saved}")
+    check(clone._cached_messages == [] and clone._cached_original_messages == [],
+          "compaction clears the prefix-replay cache")
+
+    bridge._unregister_session_engine("sess-clone-a", clone)
+    bridge._unregister_session_engine("sess-clone-b", clone)
+    if prev_telemetry is None:
+        os.environ.pop("CONTEXTPILOT_TELEMETRY_FILE", None)
+    else:
+        os.environ["CONTEXTPILOT_TELEMETRY_FILE"] = prev_telemetry
 
 
 # ── Tier 3: ordering / integration through real plugin discovery ────────────
@@ -771,6 +944,7 @@ def main() -> int:
         try:
             _copy_plugins(upstream_dir, env_home, ("contextpilot", "hermes-lcm"))
             test_register_and_no_patches(bridge, env_home)
+            test_clone_session_routing(bridge, env_home)
             have_router = (router_dir / "__init__.py").is_file()
             if not have_router:
                 print(f"\n[3] skip: hermes-skill-router plugin sources not found at {router_dir}")

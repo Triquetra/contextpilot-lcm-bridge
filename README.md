@@ -33,6 +33,21 @@ present in the sent payload.
 callers no longer get ContextPilot dedup. The default profile uses
 `chat_completions` (ollama-cloud).
 
+### Per-session engine routing
+
+Hermes clones the registered context engine per agent (`clone_for_agent()`) and
+runs the lifecycle hooks (`on_session_start`, `on_context_compressed`) on that
+clone, not on the shared instance `register()` created. The bridge therefore
+keeps a weak per-session registry: each clone registers itself under its
+`session_id` in `on_session_start`, and the `llm_request` middleware resolves
+the engine for the request's `session_id` kwarg from that registry (falling
+back to the shared engine only when no clone is registered). Optimization thus
+runs against the per-session instance, so the ContextPilot session id drives
+telemetry (`session_hash` is non-null) and per-session counters/dedup caches
+stay with the session. `on_session_start`, `on_session_reset`, and compaction
+(`on_context_compressed`) reset the turn counter, cumulative savings counters,
+and prefix-replay cache.
+
 ## Requirements
 
 This bridge requires the following plugins to be already installed in your Hermes environment:
@@ -89,8 +104,9 @@ and tooling code goes in `tests/` and `scripts/`, which the loader never globs.
 
 - `tests/test_bridge.py` — the authoritative compatibility gate against the
   upstream plugin checkouts (run with `--upstream-dir <dir>`).
-- `tests/test_middleware.py` — the `llm_request` middleware unit tests plus,
-  when the installed upstream plugins and Hermes are available, the real
+- `tests/test_middleware.py` — the `llm_request` middleware unit tests, the
+  per-agent clone routing / `session_hash` / counter-reset checks, plus, when
+  the installed upstream plugins and Hermes are available, the real
   plugin-discovery ordering check (router before bridge), the integration
   payload check, and the prefix-replay cache check.
 - `scripts/verify-bridge.py` — standalone install check outside Hermes (stubs
